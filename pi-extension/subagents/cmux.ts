@@ -176,6 +176,51 @@ async function zellijActionAsync(args: string[], surface?: string): Promise<stri
 /** Tracked subagent pane for cmux — reused across subagent launches. */
 let cmuxSubagentPane: string | null = null;
 
+/** Tracked last pane for optional right-then-down stacking on non-cmux backends. */
+let stackedSubagentPane: string | null = null;
+
+function shouldUseStackedSubagentColumn(backend: MuxBackend): boolean {
+  if (backend === "cmux") return false;
+  const mode = (process.env.PI_SUBAGENT_LAYOUT ?? "").trim().toLowerCase();
+  return mode === "right-stack" || mode === "right-then-down" || mode === "column";
+}
+
+function surfaceExists(surface: string): boolean {
+  const backend = getMuxBackend();
+  if (!backend) return false;
+
+  if (backend === "tmux") {
+    try {
+      execFileSync("tmux", ["display-message", "-p", "-t", surface, "#{pane_id}"], {
+        encoding: "utf8",
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (backend === "wezterm") {
+    try {
+      execFileSync("wezterm", ["cli", "get-text", "--pane-id", surface], { encoding: "utf8" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (backend === "zellij") {
+    try {
+      zellijActionSync(["dump-screen"], surface);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Create a new terminal surface for a subagent.
  *
@@ -187,6 +232,7 @@ let cmuxSubagentPane: string | null = null;
  */
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
+  if (!backend) throw new Error(`No supported terminal multiplexer found. ${muxSetupHint()}`);
 
   if (backend === "cmux" && cmuxSubagentPane) {
     // Verify the pane still exists before adding a tab to it
@@ -198,6 +244,15 @@ export function createSurface(name: string): string {
     } catch {}
     // Pane is gone — fall through to create a new split
     cmuxSubagentPane = null;
+  }
+
+  if (shouldUseStackedSubagentColumn(backend) && stackedSubagentPane) {
+    if (surfaceExists(stackedSubagentPane)) {
+      const surface = createSurfaceSplit(name, "down", stackedSubagentPane);
+      stackedSubagentPane = surface;
+      return surface;
+    }
+    stackedSubagentPane = null;
   }
 
   const surface = createSurfaceSplit(name, "right");
@@ -214,6 +269,10 @@ export function createSurface(name: string): string {
         cmuxSubagentPane = paneRef;
       }
     } catch {}
+  }
+
+  if (shouldUseStackedSubagentColumn(backend)) {
+    stackedSubagentPane = surface;
   }
 
   return surface;
@@ -582,6 +641,10 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
  */
 export function closeSurface(surface: string): void {
   const backend = requireMuxBackend();
+
+  if (stackedSubagentPane === surface) {
+    stackedSubagentPane = null;
+  }
 
   if (backend === "cmux") {
     execSync(`cmux close-surface --surface ${shellEscape(surface)}`, {
