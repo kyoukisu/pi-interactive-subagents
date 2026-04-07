@@ -138,12 +138,54 @@ function zellijPaneId(surface: string): string {
   return surface.startsWith("pane:") ? surface.slice("pane:".length) : surface;
 }
 
+function normalizeZellijPaneId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const match = trimmed.match(/(?:terminal_|plugin_)?(\d+)$/);
+  return match ? match[1] : "";
+}
+
 function zellijEnv(surface?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (surface) {
     env.ZELLIJ_PANE_ID = zellijPaneId(surface);
   }
   return env;
+}
+
+function zellijActionArgs(args: string[], surface?: string): string[] {
+  if (!surface) return ["action", ...args];
+
+  const paneId = zellijPaneId(surface);
+  const action = args[0];
+  const paneScopedActions = new Set([
+    "clear",
+    "close-pane",
+    "dump-screen",
+    "edit-scrollback",
+    "move-pane",
+    "page-scroll-down",
+    "page-scroll-up",
+    "paste",
+    "rename-pane",
+    "resize",
+    "scroll-down",
+    "scroll-to-bottom",
+    "scroll-to-top",
+    "scroll-up",
+    "send-keys",
+    "toggle-fullscreen",
+    "toggle-pane-borderless",
+    "toggle-pane-embed-or-floating",
+    "toggle-pane-pinned",
+    "undo-rename-pane",
+    "write",
+    "write-chars",
+  ]);
+
+  if (!paneScopedActions.has(action)) return ["action", ...args];
+  if (args.includes("--pane-id") || args.includes("-p")) return ["action", ...args];
+  return ["action", action, "--pane-id", paneId, ...args.slice(1)];
 }
 
 function waitForFile(path: string, timeoutMs = 5000): string {
@@ -159,14 +201,14 @@ function waitForFile(path: string, timeoutMs = 5000): string {
 }
 
 function zellijActionSync(args: string[], surface?: string): string {
-  return execFileSync("zellij", ["action", ...args], {
+  return execFileSync("zellij", zellijActionArgs(args, surface), {
     encoding: "utf8",
     env: zellijEnv(surface),
   });
 }
 
 async function zellijActionAsync(args: string[], surface?: string): Promise<string> {
-  const { stdout } = await execFileAsync("zellij", ["action", ...args], {
+  const { stdout } = await execFileAsync("zellij", zellijActionArgs(args, surface), {
     encoding: "utf8",
     env: zellijEnv(surface),
   });
@@ -318,32 +360,35 @@ export function createSurfaceSplit(
 
   // zellij
   const directionArg = direction === "left" || direction === "right" ? "right" : "down";
-  const tokenPath = join(
-    tmpdir(),
-    `pi-subagent-zellij-pane-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`,
-  );
   const args = ["new-pane", "--direction", directionArg, "--name", name, "--cwd", process.cwd()];
 
+  let out = "";
   try {
-    zellijActionSync(args, fromSurface);
+    out = zellijActionSync(args, fromSurface);
   } catch {
     if (!fromSurface) throw new Error("Failed to create zellij pane");
-    zellijActionSync(args);
+    out = zellijActionSync(args);
   }
 
-  // IMPORTANT: do not pass a long-running command to `new-pane`.
-  // zellij keeps the `action new-pane -- <cmd>` process attached until <cmd>
-  // exits. If <cmd> is an interactive shell, the parent call hangs forever.
-  // Instead, create a normal shell pane first, then ask the focused pane
-  // to print its own $ZELLIJ_PANE_ID into a temp file.
-  const captureIdCmd = `echo "$ZELLIJ_PANE_ID" > ${shellEscape(tokenPath)}`;
-  zellijActionSync(["write-chars", captureIdCmd]);
-  zellijActionSync(["write", "13"]);
+  let paneId = normalizeZellijPaneId(out);
 
-  const paneId = waitForFile(tokenPath);
-  try {
-    rmSync(tokenPath, { force: true });
-  } catch {}
+  if (!paneId) {
+    const tokenPath = join(
+      tmpdir(),
+      `pi-subagent-zellij-pane-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`,
+    );
+
+    // Fallback for older/odd zellij builds that do not return pane IDs on stdout.
+    // This path is intentionally kept only as a compatibility fallback.
+    const captureIdCmd = `echo "$ZELLIJ_PANE_ID" > ${shellEscape(tokenPath)}`;
+    zellijActionSync(["write-chars", captureIdCmd]);
+    zellijActionSync(["write", "13"]);
+
+    paneId = waitForFile(tokenPath);
+    try {
+      rmSync(tokenPath, { force: true });
+    } catch {}
+  }
 
   if (!paneId || !/^\d+$/.test(paneId)) {
     throw new Error(`Unexpected zellij pane id: ${paneId || "(empty)"}`);
