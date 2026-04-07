@@ -181,6 +181,7 @@ let stackedSubagentPane: string | null = null;
 
 function shouldUseStackedSubagentColumn(backend: MuxBackend): boolean {
   if (backend === "cmux") return false;
+  if (backend === "zellij") return true;
   const mode = (process.env.PI_SUBAGENT_LAYOUT ?? "").trim().toLowerCase();
   return mode === "right-stack" || mode === "right-then-down" || mode === "column";
 }
